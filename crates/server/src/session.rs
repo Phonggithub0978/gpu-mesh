@@ -127,6 +127,7 @@ pub struct VulkanSession {
     command_pools: HashMap<u64, vk::CommandPool>,
     command_buffers: HashMap<u64, vk::CommandBuffer>,
     fences: HashMap<u64, vk::Fence>,
+    semaphores: HashMap<u64, vk::Semaphore>,
     /// Last frame sent per swapchain, for XOR delta presentation.
     last_frames: HashMap<u64, Vec<u8>>,
     /// Client opted into QueuePresentDelta via Request::SetSessionOptions.
@@ -175,6 +176,7 @@ impl VulkanSession {
             command_pools: HashMap::new(),
             command_buffers: HashMap::new(),
             fences: HashMap::new(),
+            semaphores: HashMap::new(),
             last_frames: HashMap::new(),
             client_frame_delta: false,
         }
@@ -1475,9 +1477,31 @@ impl VulkanSession {
                 self.fences.insert(fence_id, fence);
                 Ok(Response::Success)
             }
+            Request::CreateSemaphore { semaphore_id } => {
+                let dev = self.device()?;
+                let semaphore =
+                    unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)? };
+                self.semaphores.insert(semaphore_id, semaphore);
+                Ok(Response::Success)
+            }
             Request::QueueSubmit {
                 queue_id,
                 command_buffer_ids,
+                fence_id,
+                dirty_memory,
+            } => self.process_request(Request::QueueSubmitSync {
+                queue_id,
+                command_buffer_ids,
+                wait_semaphore_ids: Vec::new(),
+                signal_semaphore_ids: Vec::new(),
+                fence_id,
+                dirty_memory,
+            }),
+            Request::QueueSubmitSync {
+                queue_id,
+                command_buffer_ids,
+                wait_semaphore_ids,
+                signal_semaphore_ids,
                 fence_id,
                 dirty_memory,
             } => {
@@ -1540,14 +1564,33 @@ impl VulkanSession {
                     None => vk::Fence::null(),
                 };
 
-                for (idx, &cb_handle) in vk_cbs.iter().enumerate() {
-                    let sub_info = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cb_handle));
-                    let f = if idx + 1 == vk_cbs.len() { fence } else { vk::Fence::null() };
-                    unsafe {
-                        dev.queue_submit(queue, &[sub_info], f)?;
-                        dev.queue_wait_idle(queue)?;
-                    }
-                    tracing::info!("Individual cb completed: id={} handle={:?}", command_buffer_ids[idx], cb_handle);
+                let wait_semaphores: Vec<_> = wait_semaphore_ids
+                    .iter()
+                    .map(|id| {
+                        self.semaphores
+                            .get(id)
+                            .copied()
+                            .ok_or_else(|| anyhow!("Semaphore {} not found", id))
+                    })
+                    .collect::<Result<_>>()?;
+                let signal_semaphores: Vec<_> = signal_semaphore_ids
+                    .iter()
+                    .map(|id| {
+                        self.semaphores
+                            .get(id)
+                            .copied()
+                            .ok_or_else(|| anyhow!("Semaphore {} not found", id))
+                    })
+                    .collect::<Result<_>>()?;
+                let wait_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_semaphores.len()];
+                let submit = vk::SubmitInfo::default()
+                    .wait_semaphores(&wait_semaphores)
+                    .wait_dst_stage_mask(&wait_stages)
+                    .command_buffers(&vk_cbs)
+                    .signal_semaphores(&signal_semaphores);
+                unsafe {
+                    dev.queue_submit(queue, &[submit], fence)?;
+                    dev.queue_wait_idle(queue)?;
                 }
                 tracing::info!("QueueSubmit completed: cbs={:?}", command_buffer_ids);
                 Ok(Response::Success)
@@ -1722,6 +1765,13 @@ impl VulkanSession {
                                 // Safety: fence is valid and being destroyed.
                                 unsafe {
                                     dev.destroy_fence(f, None);
+                                }
+                            }
+                        }
+                        ResourceType::Semaphore => {
+                            if let Some(semaphore) = self.semaphores.remove(&handle_id) {
+                                unsafe {
+                                    dev.destroy_semaphore(semaphore, None);
                                 }
                             }
                         }
@@ -2879,15 +2929,43 @@ impl VulkanSession {
             Request::AcquireNextImage {
                 swapchain_id,
                 timeout_ns: _,
-                semaphore_id: _,
-                fence_id: _,
+                semaphore_id,
+                fence_id,
             } => {
-                let sw = self
-                    .swapchains
-                    .get_mut(&swapchain_id)
-                    .ok_or_else(|| anyhow!("Swapchain {} not found", swapchain_id))?;
-                let idx = sw.current_index;
-                sw.current_index = (sw.current_index + 1) % sw.images.len().max(1) as u32;
+                let idx = {
+                    let sw = self
+                        .swapchains
+                        .get_mut(&swapchain_id)
+                        .ok_or_else(|| anyhow!("Swapchain {} not found", swapchain_id))?;
+                    let idx = sw.current_index;
+                    sw.current_index = (sw.current_index + 1) % sw.images.len().max(1) as u32;
+                    idx
+                };
+                let semaphore = semaphore_id
+                    .map(|id| {
+                        self.semaphores
+                            .get(&id)
+                            .copied()
+                            .ok_or_else(|| anyhow!("Semaphore {} not found", id))
+                    })
+                    .transpose()?;
+                let fence = fence_id
+                    .map(|id| {
+                        self.fences
+                            .get(&id)
+                            .copied()
+                            .ok_or_else(|| anyhow!("Fence {} not found", id))
+                    })
+                    .transpose()?
+                    .unwrap_or(vk::Fence::null());
+                if semaphore.is_some() || fence != vk::Fence::null() {
+                    let signals: Vec<_> = semaphore.into_iter().collect();
+                    let submit = vk::SubmitInfo::default().signal_semaphores(&signals);
+                    let queue = self.queue.ok_or_else(|| anyhow!("Queue not initialized"))?;
+                    unsafe {
+                        self.device()?.queue_submit(queue, &[submit], fence)?;
+                    }
+                }
                 Ok(Response::AcquireNextImage {
                     image_index: idx,
                     suboptimal: false,
@@ -2899,6 +2977,26 @@ impl VulkanSession {
             } => {
                 let dev = self.device()?.clone();
                 let queue = self.queue.ok_or_else(|| anyhow!("Queue not initialized"))?;
+                if !params.wait_semaphores.is_empty() {
+                    let wait_semaphores: Vec<_> = params
+                        .wait_semaphores
+                        .iter()
+                        .map(|id| {
+                            self.semaphores
+                                .get(id)
+                                .copied()
+                                .ok_or_else(|| anyhow!("Semaphore {} not found", id))
+                        })
+                        .collect::<Result<_>>()?;
+                    let wait_stages =
+                        vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_semaphores.len()];
+                    let submit = vk::SubmitInfo::default()
+                        .wait_semaphores(&wait_semaphores)
+                        .wait_dst_stage_mask(&wait_stages);
+                    unsafe {
+                        dev.queue_submit(queue, &[submit], vk::Fence::null())?;
+                    }
+                }
                 let internal_cmd_pool = self
                     .internal_cmd_pool
                     .ok_or_else(|| anyhow!("Internal command pool not initialized"))?;
@@ -3154,6 +3252,9 @@ impl VulkanSession {
                 for (_, f) in self.fences.drain() {
                     dev.destroy_fence(f, None);
                 }
+                for (_, semaphore) in self.semaphores.drain() {
+                    dev.destroy_semaphore(semaphore, None);
+                }
                 for (_, p) in self.pipelines.drain() {
                     dev.destroy_pipeline(p, None);
                 }
@@ -3372,7 +3473,21 @@ impl MockSession {
                 self.fences.insert(fence_id, signaled);
                 Response::Success
             }
+            Request::CreateSemaphore { .. } => Response::Success,
             Request::QueueSubmit {
+                queue_id,
+                command_buffer_ids,
+                fence_id,
+                dirty_memory,
+            } => self.handle_request(Request::QueueSubmitSync {
+                queue_id,
+                command_buffer_ids,
+                wait_semaphore_ids: Vec::new(),
+                signal_semaphore_ids: Vec::new(),
+                fence_id,
+                dirty_memory,
+            }),
+            Request::QueueSubmitSync {
                 fence_id,
                 dirty_memory,
                 ..
@@ -3445,6 +3560,7 @@ impl MockSession {
                     ResourceType::Fence => {
                         self.fences.remove(&handle_id);
                     }
+                    ResourceType::Semaphore => {}
                     ResourceType::Image => {
                         self.images.remove(&handle_id);
                     }
@@ -3637,7 +3753,14 @@ impl MockSession {
                     Response::SwapchainImages(vec![])
                 }
             }
-            Request::AcquireNextImage { swapchain_id, .. } => {
+            Request::AcquireNextImage {
+                swapchain_id,
+                fence_id,
+                ..
+            } => {
+                if let Some(fence_id) = fence_id {
+                    self.fences.insert(fence_id, true);
+                }
                 if let Some(sw) = self.swapchains.get_mut(&swapchain_id) {
                     let idx = sw.current_index;
                     sw.current_index = (sw.current_index + 1) % sw.images.len().max(1) as u32;

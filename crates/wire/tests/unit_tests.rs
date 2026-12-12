@@ -125,10 +125,14 @@ mod tests {
 
         let client_task = tokio::spawn(async move {
             // Emulate older v1 client
-            tokio::io::AsyncWriteExt::write_all(&mut client, MAGIC).await.unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut client, MAGIC)
+                .await
+                .unwrap();
             tokio::io::AsyncWriteExt::flush(&mut client).await.unwrap();
             let mut s_magic = [0u8; 8];
-            tokio::io::AsyncReadExt::read_exact(&mut client, &mut s_magic).await.unwrap();
+            tokio::io::AsyncReadExt::read_exact(&mut client, &mut s_magic)
+                .await
+                .unwrap();
             assert_eq!(&s_magic, MAGIC);
 
             let old_req = ClientHandshake {
@@ -342,6 +346,15 @@ mod tests {
             Request::QueueSubmit {
                 queue_id: 2,
                 command_buffer_ids: vec![12],
+                fence_id: Some(14),
+                dirty_memory: vec![],
+            },
+            Request::CreateSemaphore { semaphore_id: 15 },
+            Request::QueueSubmitSync {
+                queue_id: 2,
+                command_buffer_ids: vec![12],
+                wait_semaphore_ids: vec![15],
+                signal_semaphore_ids: vec![],
                 fence_id: Some(14),
                 dirty_memory: vec![],
             },

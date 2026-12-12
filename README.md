@@ -124,6 +124,26 @@ cargo run -p vkremote-server -- --bind 0.0.0.0 --port 50051
    cargo run -p mandelbrot
    ```
 
+#### Windows Client -> Linux GPU Host
+
+Start the server on the Linux GPU host:
+
+```bash
+export VKREMOTE_TOKEN="your-secret-token"
+cargo run --release -p vkremote-server -- --bind 0.0.0.0 --port 50051
+```
+
+On the Windows client, build/install the ICD manifest and point the Vulkan loader at it:
+
+```powershell
+cargo run --release -p xtask -- install-icd
+$env:VK_DRIVER_FILES = (Resolve-Path .\target\vkremote_icd.json).Path
+$env:VKREMOTE_SERVER = "192.168.1.11:50051"
+$env:VKREMOTE_TOKEN = "your-secret-token"
+```
+
+These settings expose the remote GPU to Vulkan applications launched from that PowerShell session. DXVK is primarily used with Wine/Proton; this configures the Vulkan driver side only and does not guarantee compatibility with every game or DXVK's native-Windows deployment.
+
 ---
 
 ## Distributed GPU Mesh & LLM Clustering

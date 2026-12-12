@@ -39,6 +39,7 @@ pub enum ResourceType {
     Framebuffer,
     Swapchain,
     Surface,
+    Semaphore,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2609,6 +2610,19 @@ pub enum Request {
     SetSessionOptions {
         /// Client understands `Response::QueuePresentDelta`.
         frame_delta: bool,
+    },
+    /// Appended to preserve the serialized indices of existing request variants.
+    CreateSemaphore {
+        semaphore_id: u64,
+    },
+    /// Queue submission with native binary semaphore synchronization.
+    QueueSubmitSync {
+        queue_id: u64,
+        command_buffer_ids: Vec<u64>,
+        wait_semaphore_ids: Vec<u64>,
+        signal_semaphore_ids: Vec<u64>,
+        fence_id: Option<u64>,
+        dirty_memory: Vec<MemoryChunkDiff>,
     },
 }
 

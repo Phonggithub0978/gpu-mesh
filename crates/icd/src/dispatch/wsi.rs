@@ -723,9 +723,6 @@ pub unsafe extern "system" fn vkAcquireNextImageKHR(
     let dev = DeviceDispatchable::from_vk(device);
     let sc_id = swapchain.as_raw();
 
-    let next_index = dev.client.acquire_next_image_index(sc_id).unwrap_or(0);
-    *p_image_index = next_index;
-
     let req = Request::AcquireNextImage {
         swapchain_id: sc_id,
         timeout_ns: timeout,
@@ -740,9 +737,35 @@ pub unsafe extern "system" fn vkAcquireNextImageKHR(
             Some(fence.as_raw())
         },
     };
-    let _ = dev.client.send_request(req);
-
-    ash::vk::Result::SUCCESS
+    match dev.client.send_request(req) {
+        Ok(Response::AcquireNextImage {
+            image_index,
+            suboptimal,
+        })
+        | Ok(Response::AcquireNextImageResult {
+            image_index,
+            suboptimal,
+        }) => {
+            *p_image_index = image_index;
+            if suboptimal {
+                ash::vk::Result::SUBOPTIMAL_KHR
+            } else {
+                ash::vk::Result::SUCCESS
+            }
+        }
+        Ok(Response::Error { code, message }) => {
+            tracing::error!("AcquireNextImage failed: {} ({})", message, code);
+            ash::vk::Result::ERROR_DEVICE_LOST
+        }
+        Ok(other) => {
+            tracing::error!("Unexpected AcquireNextImage response: {:?}", other);
+            ash::vk::Result::ERROR_DEVICE_LOST
+        }
+        Err(e) => {
+            tracing::error!("AcquireNextImage request failed: {}", e);
+            ash::vk::Result::ERROR_DEVICE_LOST
+        }
+    }
 }
 
 #[no_mangle]

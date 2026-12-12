@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::mem::offset_of;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use vkremote_icd::abi::{
     CommandBufferDispatchable, DeviceDispatchable, InstanceDispatchable,
     PhysicalDeviceDispatchable, QueueDispatchable,
@@ -32,7 +32,13 @@ fn timeline_submission_advances_only_after_remote_completion() {
     let observed = calls.clone();
     let client = Client::new_with_transport(Box::new(MockTransport::new(move |req| {
         match req {
-            Request::QueueSubmit { .. } => {
+            Request::QueueSubmitSync {
+                wait_semaphore_ids,
+                signal_semaphore_ids,
+                ..
+            } => {
+                assert!(wait_semaphore_ids.is_empty());
+                assert!(signal_semaphore_ids.is_empty());
                 observed.fetch_add(1, Ordering::SeqCst);
             }
             Request::WriteMemoryRanges { .. } => {} // dirty memory flush, benign
@@ -65,9 +71,12 @@ fn timeline_submission_advances_only_after_remote_completion() {
             .semaphores(&semaphores)
             .values(&values);
         assert_eq!(vkWaitSemaphores(handle, &wait, 0), ash::vk::Result::TIMEOUT);
-        let mut timeline =
-            ash::vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+        let submit_wait_values = [3];
+        let mut timeline = ash::vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&submit_wait_values)
+            .signal_semaphore_values(&values);
         let submit = ash::vk::SubmitInfo::default()
+            .wait_semaphores(&semaphores)
             .signal_semaphores(&semaphores)
             .push_next(&mut timeline);
         assert_eq!(
@@ -118,6 +127,103 @@ fn timeline_wait_all_any_and_host_signal() {
 }
 
 #[test]
+fn binary_semaphores_are_forwarded_with_queue_submission() {
+    use vkremote_icd::dispatch::{vkCreateSemaphore, vkQueueSubmit};
+
+    let requests: Arc<Mutex<Vec<Request>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&requests);
+    let client = Client::new_with_transport(Box::new(MockTransport::new(move |req| {
+        observed.lock().unwrap().push(req.clone());
+        Ok(Response::Success)
+    })));
+    let mut device = DeviceDispatchable::new(1, client.clone(), std::ptr::null_mut());
+    let device_handle = DeviceDispatchable::to_vk(&mut *device);
+    let mut queue = QueueDispatchable::new(2, &mut *device, client, 0, 0);
+
+    unsafe {
+        let create_info = ash::vk::SemaphoreCreateInfo::default();
+        let mut wait_semaphore = ash::vk::Semaphore::null();
+        let mut signal_semaphore = ash::vk::Semaphore::null();
+        assert_eq!(
+            vkCreateSemaphore(
+                device_handle,
+                &create_info,
+                std::ptr::null(),
+                &mut wait_semaphore
+            ),
+            ash::vk::Result::SUCCESS
+        );
+        assert_eq!(
+            vkCreateSemaphore(
+                device_handle,
+                &create_info,
+                std::ptr::null(),
+                &mut signal_semaphore
+            ),
+            ash::vk::Result::SUCCESS
+        );
+
+        let waits = [wait_semaphore];
+        let signals = [signal_semaphore];
+        let submit = ash::vk::SubmitInfo::default()
+            .wait_semaphores(&waits)
+            .signal_semaphores(&signals);
+        assert_eq!(
+            vkQueueSubmit(
+                QueueDispatchable::to_vk(&mut *queue),
+                1,
+                &submit,
+                ash::vk::Fence::null()
+            ),
+            ash::vk::Result::SUCCESS
+        );
+    }
+
+    let requests = requests.lock().unwrap();
+    assert!(matches!(&requests[0], Request::CreateSemaphore { .. }));
+    assert!(matches!(&requests[1], Request::CreateSemaphore { .. }));
+    assert!(matches!(
+        &requests[2],
+        Request::QueueSubmitSync {
+            wait_semaphore_ids,
+            signal_semaphore_ids,
+            ..
+        } if wait_semaphore_ids.len() == 1
+            && signal_semaphore_ids.len() == 1
+    ));
+}
+
+#[test]
+fn swapchain_acquire_uses_server_image_index() {
+    use vkremote_icd::dispatch::vkAcquireNextImageKHR;
+
+    let client = Client::new_with_transport(Box::new(MockTransport::new(|req| {
+        assert!(matches!(req, Request::AcquireNextImage { .. }));
+        Ok(Response::AcquireNextImage {
+            image_index: 2,
+            suboptimal: false,
+        })
+    })));
+    let mut device = DeviceDispatchable::new(1, client, std::ptr::null_mut());
+    let device_handle = DeviceDispatchable::to_vk(&mut *device);
+    let mut image_index = u32::MAX;
+
+    let result = unsafe {
+        vkAcquireNextImageKHR(
+            device_handle,
+            ash::vk::SwapchainKHR::from_raw(7),
+            u64::MAX,
+            ash::vk::Semaphore::null(),
+            ash::vk::Fence::null(),
+            &mut image_index,
+        )
+    };
+
+    assert_eq!(result, ash::vk::Result::SUCCESS);
+    assert_eq!(image_index, 2);
+}
+
+#[test]
 fn large_memory_upload_is_split_before_submission() {
     let uploads = Arc::new(AtomicUsize::new(0));
     let observed = uploads.clone();
@@ -127,7 +233,7 @@ fn large_memory_upload_is_split_before_submission() {
                 assert!(diffs.len() <= 32);
                 observed.fetch_add(diffs.len(), Ordering::SeqCst);
             }
-            Request::QueueSubmit { dirty_memory, .. } => {
+            Request::QueueSubmitSync { dirty_memory, .. } => {
                 assert!(dirty_memory.is_empty());
                 assert_eq!(observed.load(Ordering::SeqCst), 33);
             }
@@ -411,7 +517,7 @@ fn test_mock_client_and_shadow_memory_tracker() {
             Request::GetDeviceSnapshot => Ok(Response::DeviceSnapshot(mock_snapshot())),
             Request::CreateDevice { .. } => Ok(Response::Success),
             Request::AllocateMemory { .. } => Ok(Response::Success),
-            Request::QueueSubmit { .. } => Ok(Response::Success),
+            Request::QueueSubmitSync { .. } => Ok(Response::Success),
             Request::WaitForFences { .. } => Ok(Response::Success),
             Request::DestroyResource { .. } => Ok(Response::Success),
             _ => Ok(Response::Success),
@@ -585,15 +691,13 @@ fn test_generate_icd_json() {
 fn test_bind_buffer_and_image_memory_are_batched() {
     let batch_counts = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed = batch_counts.clone();
-    let client = Client::new_with_transport(Box::new(MockTransport::new(move |req| {
-        match req {
-            Request::CommandBatch { commands } => {
-                observed.lock().unwrap().push(commands.len());
-                Ok(Response::Success)
-            }
-            Request::BeginCommandBuffer { .. } => Ok(Response::Success),
-            other => panic!("Unexpected request: {:?}", std::mem::discriminant(other)),
+    let client = Client::new_with_transport(Box::new(MockTransport::new(move |req| match req {
+        Request::CommandBatch { commands } => {
+            observed.lock().unwrap().push(commands.len());
+            Ok(Response::Success)
         }
+        Request::BeginCommandBuffer { .. } => Ok(Response::Success),
+        other => panic!("Unexpected request: {:?}", std::mem::discriminant(other)),
     })));
 
     // Send 10 BindBufferMemory requests

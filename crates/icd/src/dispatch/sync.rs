@@ -60,16 +60,37 @@ pub unsafe extern "system" fn vkCreateSemaphore(
     }
     let dev = DeviceDispatchable::from_vk(device);
     let sem_id = dev.client.next_id();
+    let mut is_timeline = false;
     if !p_create_info.is_null() {
         let mut next = (*p_create_info).p_next as *const ash::vk::BaseInStructure;
         while !next.is_null() {
             if (*next).s_type == ash::vk::StructureType::SEMAPHORE_TYPE_CREATE_INFO {
                 let info = &*(next as *const ash::vk::SemaphoreTypeCreateInfo);
                 if info.semaphore_type == ash::vk::SemaphoreType::TIMELINE {
+                    is_timeline = true;
                     dev.client.register_timeline(sem_id, info.initial_value);
                 }
             }
             next = (*next).p_next;
+        }
+    }
+    if !is_timeline {
+        match dev.client.send_request(Request::CreateSemaphore {
+            semaphore_id: sem_id,
+        }) {
+            Ok(Response::Success) => {}
+            Ok(Response::Error { code, message }) => {
+                tracing::error!("CreateSemaphore failed: {} ({})", message, code);
+                return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
+            }
+            Ok(other) => {
+                tracing::error!("Unexpected CreateSemaphore response: {:?}", other);
+                return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
+            }
+            Err(e) => {
+                tracing::error!("CreateSemaphore request failed: {}", e);
+                return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
+            }
         }
     }
     *p_semaphore = ash::vk::Semaphore::from_raw(sem_id);
@@ -83,9 +104,16 @@ pub unsafe extern "system" fn vkDestroySemaphore(
     _p_allocator: *const ash::vk::AllocationCallbacks,
 ) {
     if !device.is_null() {
-        DeviceDispatchable::from_vk(device)
-            .client
-            .remove_timeline(semaphore.as_raw());
+        let client = &DeviceDispatchable::from_vk(device).client;
+        let id = semaphore.as_raw();
+        if client.timeline_value(id).is_some() {
+            client.remove_timeline(id);
+        } else {
+            let _ = client.send_request(Request::DestroyResource {
+                handle_id: id,
+                resource_type: ResourceType::Semaphore,
+            });
+        }
     }
 }
 
