@@ -90,20 +90,59 @@ pub unsafe extern "system" fn vkQueueSubmit(
         return ash::vk::Result::SUCCESS;
     }
     let mut timeline_signals = Vec::new();
+    let mut timeline_waits = Vec::new();
+    let mut wait_semaphore_ids = Vec::new();
+    let mut signal_semaphore_ids = Vec::new();
     if submit_count == 1 && !p_submits.is_null() {
         let submit = &*p_submits;
+        if submit.wait_semaphore_count > 0 && !submit.p_wait_semaphores.is_null() {
+            for i in 0..submit.wait_semaphore_count as usize {
+                let id = (*submit.p_wait_semaphores.add(i)).as_raw();
+                if q.client.timeline_value(id).is_none() {
+                    wait_semaphore_ids.push(id);
+                }
+            }
+        }
+        if submit.signal_semaphore_count > 0 && !submit.p_signal_semaphores.is_null() {
+            for i in 0..submit.signal_semaphore_count as usize {
+                let id = (*submit.p_signal_semaphores.add(i)).as_raw();
+                if q.client.timeline_value(id).is_none() {
+                    signal_semaphore_ids.push(id);
+                }
+            }
+        }
         let mut next = submit.p_next as *const ash::vk::BaseInStructure;
         while !next.is_null() {
             if (*next).s_type == ash::vk::StructureType::TIMELINE_SEMAPHORE_SUBMIT_INFO {
                 let timeline = &*(next as *const ash::vk::TimelineSemaphoreSubmitInfo);
-                for i in 0..submit.signal_semaphore_count as usize {
-                    let id = (*submit.p_signal_semaphores.add(i)).as_raw();
-                    if q.client.timeline_value(id).is_some() {
-                        timeline_signals.push((id, *timeline.p_signal_semaphore_values.add(i)));
+                if !submit.p_wait_semaphores.is_null()
+                    && !timeline.p_wait_semaphore_values.is_null()
+                {
+                    for i in 0..submit.wait_semaphore_count as usize {
+                        let id = (*submit.p_wait_semaphores.add(i)).as_raw();
+                        if q.client.timeline_value(id).is_some() {
+                            timeline_waits.push((id, *timeline.p_wait_semaphore_values.add(i)));
+                        }
+                    }
+                }
+                if !submit.p_signal_semaphores.is_null()
+                    && !timeline.p_signal_semaphore_values.is_null()
+                {
+                    for i in 0..submit.signal_semaphore_count as usize {
+                        let id = (*submit.p_signal_semaphores.add(i)).as_raw();
+                        if q.client.timeline_value(id).is_some() {
+                            timeline_signals.push((id, *timeline.p_signal_semaphore_values.add(i)));
+                        }
                     }
                 }
             }
             next = (*next).p_next;
+        }
+    }
+    if !timeline_waits.is_empty() {
+        let result = q.client.wait_timelines(&timeline_waits, false, u64::MAX);
+        if result != ash::vk::Result::SUCCESS {
+            return result;
         }
     }
     let mut command_buffer_ids = Vec::new();
@@ -155,9 +194,11 @@ pub unsafe extern "system" fn vkQueueSubmit(
         }
     }
 
-    let req = Request::QueueSubmit {
+    let req = Request::QueueSubmitSync {
         queue_id: q.id,
         command_buffer_ids,
+        wait_semaphore_ids,
+        signal_semaphore_ids,
         fence_id,
         dirty_memory: Vec::new(),
     };

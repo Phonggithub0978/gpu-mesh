@@ -477,9 +477,6 @@ impl Client {
             // Client-assigned pipeline ids; the reply is only logged. Blender
             // compiles pipelines lazily, ~15-50 per frame while warming up.
             | Request::CreateGraphicsPipelines { .. }
-            // Replies ignored (client computes the image index / uses own ids); the
-            // server still executes them in order before the next synchronous call.
-            | Request::AcquireNextImage { .. }
             | Request::BindImageMemory { .. }
             | Request::ResetFences { .. }
             | Request::CreateDescriptorPool { .. }
@@ -513,6 +510,8 @@ impl Client {
         matches!(
             req,
             Request::QueueSubmit { .. }
+                | Request::QueueSubmitSync { .. }
+                | Request::AcquireNextImage { .. }
                 | Request::QueuePresent { .. }
                 | Request::BeginCommandBuffer { .. }
                 | Request::WriteMemoryRanges { .. }
