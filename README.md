@@ -136,7 +136,7 @@ cargo run --release -p vkremote-server -- --bind 0.0.0.0 --port 50051
 On the Windows client, build/install the ICD manifest and point the Vulkan loader at it:
 
 ```powershell
-cargo run --release -p xtask -- install-icd
+cargo run --release -p xtask -- install-icd --release
 $env:VK_DRIVER_FILES = (Resolve-Path .\target\vkremote_icd.json).Path
 $env:VKREMOTE_SERVER = "192.168.1.11:50051"
 $env:VKREMOTE_TOKEN = "your-secret-token"
